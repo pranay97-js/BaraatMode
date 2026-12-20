@@ -1,0 +1,1 @@
+"""Baraat Mode shared contracts."""

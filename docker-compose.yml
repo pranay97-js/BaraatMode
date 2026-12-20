@@ -1,0 +1,14 @@
+services:
+  dynamodb-local:
+    image: amazon/dynamodb-local:1.25.1
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-inMemory"]
+    ports:
+      - "8001:8000"
+
+  solver:
+    profiles: ["container-solver"]
+    build:
+      context: .
+      dockerfile: solver/Dockerfile
+    ports:
+      - "8002:8080"

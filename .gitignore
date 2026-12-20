@@ -1,0 +1,63 @@
+# Python & Virtual Environments
+.venv/
+venv/
+tools/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local Data, Databases & Secrets
+.data/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.pem
+*.key
+*.p12
+*.pfx
+
+# AWS Credentials, Config & Deployment Plans
+.aws/
+*credentials*.json
+*secret*
+aws-exports.js
+.local/
+*.zip
+docs/BaraatMode-owner-source.zip
+
+# Private Agent Coordination Logs, Internal Prompts & Handoffs
+AGENTS.md
+docs/AGENT_SYNC.md
+docs/progress.md
+prompts/
+Antigravity-Handoff/
+
+# Historical Project Copies & Raw Design Exports
+Baraat-Mode-v3/
+baraat_mode_design_system/
+
+# Node / Vite / Playwright
+node_modules/
+web/dist/
+*.tsbuildinfo
+test-results/
+playwright-report/
+blob-report/
+
+# AWS SAM & Build Artifacts
+.aws-sam/
+infra/.aws-sam/
+
+# Debug Logs & OS Artifacts
+debug.log
+*.log
+.DS_Store
+Thumbs.db

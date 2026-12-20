@@ -1,0 +1,3 @@
+-r ../../solver/requirements.txt
+boto3==1.45.2
+pytest==9.2.0

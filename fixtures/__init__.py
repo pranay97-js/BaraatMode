@@ -1,0 +1,1 @@
+"""Synthetic wedding data only."""

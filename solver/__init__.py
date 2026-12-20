@@ -1,0 +1,1 @@
+"""Stateless seating computations."""

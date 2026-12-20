@@ -1,0 +1,373 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Baraat Mode (ap-south-1, <= INR 500 target) — HTTP API v2, Cognito PKCE,
+  API Lambda (Python 3.12), Solver Lambda (ECR Container, zero DB perms), DynamoDB On-Demand.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: demo
+    AllowedValues: [dev, staging, demo]
+  AllowedSpaOrigin:
+    Type: String
+    Default: https://main.example.amplifyapp.com
+  CognitoCallbackUrl:
+    Type: String
+    Default: https://main.example.amplifyapp.com/callback
+  CognitoLogoutUrl:
+    Type: String
+    Default: https://main.example.amplifyapp.com/
+  CognitoDomainPrefix:
+    Type: String
+    Default: baraatmode-staff-demo
+    AllowedPattern: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+  SolverImageUri:
+    Type: String
+    Description: "Immutable ECR image digest URI (...@sha256:...) built from solver/Dockerfile (required; no placeholder default)"
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$"
+
+Globals:
+  Function:
+    Timeout: 10
+    MemorySize: 512
+
+Resources:
+  BaraatModeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BaraatMode-${EnvironmentName}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+
+  StaffUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "baraatmode-staff-${EnvironmentName}"
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+
+  StaffHostGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Host
+      UserPoolId: !Ref StaffUserPool
+
+  StaffUsherGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Usher
+      UserPoolId: !Ref StaffUserPool
+
+  StaffUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "baraatmode-spa-${EnvironmentName}"
+      UserPoolId: !Ref StaffUserPool
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs: [!Ref CognitoCallbackUrl]
+      LogoutURLs: [!Ref CognitoLogoutUrl]
+      SupportedIdentityProviders: [COGNITO]
+
+  StaffUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref StaffUserPool
+
+  SolverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/baraatmode-solver-${EnvironmentName}"
+      RetentionInDays: 7
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/baraatmode-api-${EnvironmentName}"
+      RetentionInDays: 7
+
+  SolverFunction:
+    Type: AWS::Serverless::Function
+    # Deploys the prebuilt immutable ECR digest passed via ImageUri (!Ref SolverImageUri).
+    # Build & push solver/Dockerfile separately before preview so sam build never overrides ImageUri.
+    Properties:
+      FunctionName: !Sub "baraatmode-solver-${EnvironmentName}"
+      PackageType: Image
+      ImageUri: !Ref SolverImageUri
+      Architectures: [x86_64]
+      MemorySize: 1769
+      Timeout: 10
+      # Zero DynamoDB permissions & no public HTTP endpoint
+      Policies:
+        - AWSLambdaBasicExecutionRole
+
+  BaraatHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins: [!Ref AllowedSpaOrigin]
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Authorization, Content-Type]
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      Auth:
+        Authorizers:
+          CognitoStaffAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${StaffUserPool}"
+              audience: [!Ref StaffUserPoolClient]
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "baraatmode-api-${EnvironmentName}"
+      Runtime: python3.12
+      Handler: api.app.handler
+      CodeUri: ..
+      Architectures: [x86_64]
+      Environment:
+        Variables:
+          APP_ENV: staging
+          DDB_MODE: dynamodb-aws
+          DYNAMODB_TABLE_NAME: !Ref BaraatModeTable
+          AUTH_MODE: cognito
+          COGNITO_USER_POOL_ID: !Ref StaffUserPool
+          COGNITO_CLIENT_ID: !Ref StaffUserPoolClient
+          SOLVER_MODE: aws-lambda
+          SOLVER_LAMBDA_NAME: !GetAtt SolverFunction.Arn
+          SOLVER_TIME_LIMIT_SECONDS: "2.0"
+          SOLVER_RANDOM_SEED: "42"
+          SOLVER_NUM_WORKERS: "1"
+          NOTIFICATION_PROVIDER: simulator
+          ENABLE_EXTERNAL_MESSAGING: "false"
+          NOTIFICATION_DEFAULT_COOLDOWN_MINUTES: "90"
+          CORS_ALLOW_ORIGINS: !Ref AllowedSpaOrigin
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BaraatModeTable
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SolverFunction
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /health
+            Method: GET
+        GuestMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /guest/me
+            Method: GET
+        GuestRsvp:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /guest/rsvp
+            Method: PUT
+        GuestNotifications:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /guest/notifications
+            Method: GET
+        StaffDashboard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /staff/weddings/{weddingId}/dashboard
+            Method: GET
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        StaffCheckins:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /staff/weddings/{weddingId}/checkins
+            Method: POST
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostInvites:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/invites
+            Method: POST
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostRevokeInvite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/invites/{inviteId}
+            Method: DELETE
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostReplay:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/replay
+            Method: POST
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostProposals:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/proposals
+            Method: POST
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostPublish:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/proposals/{proposalId}/publish
+            Method: POST
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostConflicts:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/conflicts
+            Method: PUT
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostTables:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/tables/{tableId}
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostNotifications:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/notifications
+            Method: GET
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostNotificationPreview:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/notifications/preview
+            Method: POST
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+        HostNotificationRetry:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaraatHttpApi
+            Path: /host/weddings/{weddingId}/notifications/{messageId}/retry
+            Method: POST
+            Auth:
+              Authorizer: CognitoStaffAuthorizer
+
+  HttpApi5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "baraatmode-httpapi-5xx-${EnvironmentName}"
+      AlarmDescription: "HTTP API Gateway 5xx responses >= 1 in 5 minutes"
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref BaraatHttpApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ApiLambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "baraatmode-api-lambda-errors-${EnvironmentName}"
+      AlarmDescription: "API Lambda unhandled Errors >= 1 in 5 minutes"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  SolverErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "baraatmode-solver-errors-${EnvironmentName}"
+      AlarmDescription: "Solver Lambda unhandled errors >= 1 in 5 minutes"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SolverFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  SolverDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "baraatmode-solver-p95-duration-${EnvironmentName}"
+      AlarmDescription: "Solver Lambda p95 duration >= 2500ms (approaching 2.0s CP-SAT budget)"
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SolverFunction
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2500
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiBaseUrl:
+    Value: !Sub "https://${BaraatHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  CognitoUserPoolId:
+    Value: !Ref StaffUserPool
+  CognitoClientId:
+    Value: !Ref StaffUserPoolClient
+  CognitoHostedDomainUrl:
+    Description: "Maps directly to VITE_COGNITO_DOMAIN"
+    Value: !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com"
+  DynamoTableName:
+    Value: !Ref BaraatModeTable
+  SolverFunctionArn:
+    Value: !GetAtt SolverFunction.Arn

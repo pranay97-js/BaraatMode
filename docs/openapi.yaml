@@ -1,0 +1,592 @@
+openapi: 3.1.0
+info:
+  title: Baraat Mode API
+  version: 1.0.0
+  description: >
+    Authoritative HTTP API contract for Baraat Mode (Winter Hacks v3).
+    All timestamps are timezone-aware UTC ISO-8601 instants; UI renders Asia/Kolkata (IST).
+    Standard error envelope: { code, message, requestId }.
+servers:
+  - url: http://localhost:8000
+    description: Local FastAPI development server
+  - url: https://{apiId}.execute-api.ap-south-1.amazonaws.com
+    description: AWS API Gateway HTTP API (ap-south-1)
+
+security: []
+
+paths:
+  /host/weddings/{weddingId}/invites:
+    post:
+      summary: Create household invite link (Host only)
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [householdId]
+              properties:
+                householdId: { type: string }
+                expiresInHours: { type: integer, minimum: 1, maximum: 720, default: 168 }
+      responses:
+        "201":
+          description: Invite created; raw fragment returned once for copyable share URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [inviteId, householdId, shareUrl, expiresAt]
+                properties:
+                  inviteId: { type: string }
+                  householdId: { type: string }
+                  shareUrl: { type: string, example: "https://app.example/g#<opaque-256bit-token>" }
+                  expiresAt: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /host/weddings/{weddingId}/invites/{inviteId}:
+    delete:
+      summary: Revoke household invite immediately (Host only)
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+        - name: inviteId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Invite revoked; subsequent requests with this token fail with 401/403
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [inviteId, revoked]
+                properties:
+                  inviteId: { type: string }
+                  revoked: { type: boolean, const: true }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /guest/me:
+    get:
+      summary: Get scoped household RSVP, service state, active assignment and exit deadline
+      security: [{ GuestToken: [] }]
+      responses:
+        "200":
+          description: Household-scoped snapshot (Cache-Control no-store)
+          headers:
+            Cache-Control: { schema: { type: string, example: "no-store" } }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GuestMeResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /guest/rsvp:
+    put:
+      summary: Validate and save linked household round-trip RSVP (optimistic versioned)
+      security: [{ GuestToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GuestRsvpRequest"
+      responses:
+        "200":
+          description: Updated household RSVP and incremented inputRevision
+          headers:
+            Cache-Control: { schema: { type: string, example: "no-store" } }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GuestMeResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+
+  /guest/notifications:
+    get:
+      summary: List simulated/delivered alerts for the linked household only
+      security: [{ GuestToken: [] }]
+      responses:
+        "200":
+          description: Household-only notifications
+          headers:
+            Cache-Control: { schema: { type: string, example: "no-store" } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/NotificationItem" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /guest/parse-itinerary:
+    post:
+      summary: P1 deterministic offline-first itinerary parser (returns unconfirmed draft + ambiguousFields)
+      security: [{ GuestToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rawText]
+              properties:
+                rawText: { type: string, minLength: 3, maxLength: 500 }
+      responses:
+        "200":
+          description: Parsed draft requiring explicit user confirmation before PUT /guest/rsvp
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ParsedItineraryResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /staff/weddings/{weddingId}/dashboard:
+    get:
+      summary: Role-filtered staff dashboard (Ushers receive masked/check-in fields without host conflict reasons)
+      security: [{ CognitoStaff: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+        - name: sessionId
+          in: query
+          required: false
+          schema: { type: string, default: "reception" }
+      responses:
+        "200":
+          description: Role-filtered wedding & session state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffDashboardResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /host/weddings/{weddingId}/replay:
+    post:
+      summary: Apply allowlisted synthetic rail event (rejects older observedAt, dedups providerEventId)
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fixtureEventId]
+              properties:
+                fixtureEventId: { type: string, example: "fog-delay-12002-2026-12-19" }
+                sessionId: { type: string, default: "reception" }
+      responses:
+        "200":
+          description: Event applied or deduplicated cleanly
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [applied, deduplicated, staleRejected, sharedInputRevision]
+                properties:
+                  applied: { type: boolean }
+                  deduplicated: { type: boolean }
+                  staleRejected: { type: boolean }
+                  sharedInputRevision: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+
+  /host/weddings/{weddingId}/proposals:
+    post:
+      summary: Solve, independently validate, and stage a READY proposal (never auto-publishes)
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sessionId: { type: string, default: "reception" }
+      responses:
+        "201":
+          description: Staged READY proposal with before/after preview and validUntil
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+
+  /host/weddings/{weddingId}/proposals/{proposalId}/publish:
+    post:
+      summary: Atomically publish a READY proposal (409 on stale revision/pointer; 422 on expired proposal or validation failure)
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+        - name: proposalId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Published atomically (idempotent if already PUBLISHED)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+
+  /staff/weddings/{weddingId}/checkins:
+    post:
+      summary: Idempotent gate check-in or walk-in registration (increments session inputRevision)
+      security: [{ CognitoStaff: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId, mode]
+              properties:
+                requestId: { type: string, minLength: 8 }
+                sessionId: { type: string, default: "reception" }
+                mode: { type: string, enum: [HOUSEHOLD, WALK_IN] }
+                householdId: { type: string }
+                displayLabel: { type: string }
+                groupSize: { type: integer, minimum: 1 }
+                wheelchairs: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Check-in persisted (idempotent on duplicate requestId)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [householdId, status, sessionInputRevision, idempotentReplay]
+                properties:
+                  householdId: { type: string }
+                  status: { type: string, enum: [AT_VENUE, SEATED, WALK_IN] }
+                  sessionInputRevision: { type: integer }
+                  idempotentReplay: { type: boolean }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+
+  /host/weddings/{weddingId}/conflicts:
+    put:
+      summary: Atomically replace session seating conflict rules (Host-only, increments sessionInputRevision)
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conflicts]
+              properties:
+                sessionId: { type: string, default: "reception" }
+                conflicts:
+                  type: array
+                  items:
+                    type: object
+                    required: [left, right, rule]
+                    properties:
+                      left: { type: string }
+                      right: { type: string }
+                      rule: { type: string, enum: [not_same_table, not_adjacent_table] }
+      responses:
+        "200":
+          description: Session conflict rules updated and sessionInputRevision incremented
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422":
+          description: Invalid conflict rule or cluster identifier
+
+  /host/weddings/{weddingId}/tables/{tableId}:
+    patch:
+      summary: Update per-wave table readiness or release reserve table (increments session inputRevision)
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+        - name: tableId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sessionId: { type: string, default: "reception" }
+                reserve: { type: boolean }
+                perWaveReadiness:
+                  type: object
+                  additionalProperties: { type: boolean }
+      responses:
+        "200":
+          description: Table updated and session revision incremented
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /host/weddings/{weddingId}/notifications:
+    get:
+      summary: Host notification history & ledger state (tokens redacted)
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+        - name: sessionId
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Notification ledger & simulated outbound history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, provider, externalMessagingEnabled]
+                properties:
+                  provider: { type: string, enum: [simulator] }
+                  externalMessagingEnabled: { type: boolean, const: false }
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/NotificationItem" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /host/weddings/{weddingId}/notifications/preview:
+    post:
+      summary: Redacted notification preview with zero delivery side effects
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [householdId, category]
+              properties:
+                householdId: { type: string }
+                category: { $ref: "#/components/schemas/NotificationCategory" }
+      responses:
+        "200":
+          description: Redacted preview text (never mutates ledger)
+
+  /host/weddings/{weddingId}/notifications/{messageId}/retry:
+    post:
+      summary: Retry a FAILED simulated notification under the same message ID
+      security: [{ CognitoHost: [] }]
+      parameters:
+        - $ref: "#/components/parameters/WeddingId"
+        - name: messageId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Retry executed and attempt history retained
+
+components:
+  securitySchemes:
+    CognitoHost:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Cognito access token with Host role & wedding membership
+    CognitoStaff:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Cognito access token with Host or Usher role
+    GuestToken:
+      type: http
+      scheme: bearer
+      description: High-entropy household invite token extracted from URL #fragment
+
+  parameters:
+    WeddingId:
+      name: weddingId
+      in: path
+      required: true
+      schema: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+
+  responses:
+    BadRequest:
+      description: Malformed syntax or JSON
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Unauthorized:
+      description: Missing, expired, or revoked credential
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Forbidden:
+      description: Role or household scope violation
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    NotFound:
+      description: Resource missing or inaccessible
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Conflict:
+      description: Stale inputRevision / activePlanId or competing edit
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    ValidationError:
+      description: Business rule or independent validator rejection
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [code, message, requestId]
+      properties:
+        code: { type: string, example: "STALE_PROPOSAL_CONFLICT" }
+        message: { type: string }
+        requestId: { type: string }
+
+    NotificationCategory:
+      type: string
+      enum:
+        - WEDDING_INVITATION
+        - RSVP_CONFIRMATION
+        - TRAVEL_DISRUPTION
+        - DINNER_WAVE_REASSIGNMENT
+        - TABLE_ASSIGNMENT
+        - DEPARTURE_REMINDER
+        - RETURN_DISRUPTION
+        - CANCELLATION_INTERVENTION
+
+    NotificationItem:
+      type: object
+      required: [messageId, householdId, category, severity, state, attemptNumber, createdAt]
+      properties:
+        messageId: { type: string }
+        householdId: { type: string }
+        category: { $ref: "#/components/schemas/NotificationCategory" }
+        severity: { type: string, enum: [info, warning, urgent] }
+        state: { type: string, enum: [QUEUED, SIMULATED, FAILED, SUPPRESSED, PROVIDER_ACCEPTED, DELIVERED] }
+        attemptNumber: { type: integer }
+        errorCode: { type: string, nullable: true }
+        redactedPreview: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    GuestMeResponse:
+      type: object
+      required: [householdId, displayLabel, confirmationStatus, sharedInputRevision, sessionInputRevision, lastRefreshedAt]
+      properties:
+        householdId: { type: string }
+        displayLabel: { type: string }
+        confirmationStatus: { type: string, enum: [CONFIRMED, PENDING, DECLINED] }
+        itinerary: { type: object, nullable: true }
+        departureSubgroups: { type: array, items: { type: object } }
+        assignment: { type: object, nullable: true }
+        exitDeadline: { type: string, format: date-time, nullable: true }
+        returnConflictMinutes: { type: integer, nullable: true }
+        sharedInputRevision: { type: integer }
+        sessionInputRevision: { type: integer }
+        lastRefreshedAt: { type: string, format: date-time }
+
+    GuestRsvpRequest:
+      type: object
+      required: [expectedRevision, confirmationStatus, groupSize, departureSubgroups, seatingClusters]
+      properties:
+        expectedRevision: { type: integer }
+        confirmationStatus: { type: string, enum: [CONFIRMED, PENDING, DECLINED] }
+        groupSize: { type: integer, minimum: 1 }
+        itinerary: { type: object, nullable: true }
+        departureSubgroups: { type: array, items: { type: object } }
+        seatingClusters: { type: array, items: { type: object } }
+        consentPrefs: { type: object }
+
+    StaffDashboardResponse:
+      type: object
+      required: [weddingId, sessionId, role, activePlanId, sharedInputRevision, sessionInputRevision, households, tables]
+      properties:
+        weddingId: { type: string }
+        sessionId: { type: string }
+        role: { type: string, enum: [Host, Usher] }
+        activePlanId: { type: string, nullable: true }
+        sharedInputRevision: { type: integer }
+        sessionInputRevision: { type: integer }
+        households: { type: array, items: { type: object } }
+        tables: { type: array, items: { type: object } }
+        conflicts:
+          type: array
+          description: Present ONLY for Host role; omitted/empty for Usher
+          items: { type: object }
+        exceptions: { type: array, items: { type: string } }
+
+    ProposalResponse:
+      type: object
+      required: [proposalId, status, basePlanId, baseSessionRevision, baseSharedRevision, validUntil, solveMillis, solverStatus, assignments, validatorOutput]
+      properties:
+        proposalId: { type: string }
+        status: { type: string, enum: [STAGING, READY, PUBLISHED, EXPIRED, SUPERSEDED] }
+        basePlanId: { type: string, nullable: true }
+        baseSessionRevision: { type: integer }
+        baseSharedRevision: { type: integer }
+        validUntil: { type: string, format: date-time }
+        solveMillis: { type: integer }
+        solverStatus: { type: string, enum: [OPTIMAL, FEASIBLE, INFEASIBLE, UNKNOWN, INVALID_MODEL] }
+        assignments: { type: array, items: { type: object } }
+        validatorOutput:
+          type: object
+          required: [errors, lockedExceptions]
+          properties:
+            errors: { type: array, items: { type: string } }
+            lockedExceptions: { type: array, items: { type: string } }
+
+    ParsedItineraryResponse:
+      type: object
+      required: [requiresConfirmation, ambiguousFields, fields]
+      properties:
+        requiresConfirmation: { type: boolean, const: true }
+        ambiguousFields: { type: array, items: { type: string } }
+        fields:
+          type: object
+          additionalProperties:
+            type: object
+            required: [value, confidence, sourceSpan]
+            properties:
+              value: {}
+              confidence: { type: number, minimum: 0, maximum: 1 }
+              sourceSpan: { type: string }

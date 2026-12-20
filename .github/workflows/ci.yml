@@ -1,0 +1,96 @@
+name: Baraat Mode CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-and-solver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r api/requirements.txt -r solver/requirements.txt -r tests/solver/requirements.txt pytest httpx pyyaml openapi-spec-validator
+      - name: Run API, Security, QA & Solver Pytest Suite
+        env:
+          APP_ENV: test
+          DDB_MODE: local-adapter
+          AUTH_MODE: local-dev
+          NOTIFICATION_PROVIDER: simulator
+          ENABLE_EXTERNAL_MESSAGING: "false"
+        run: pytest -p no:cacheprovider -v --tb=short tests/api tests/solver
+      - name: Run 400-Person Warm-Start Solver Benchmark
+        run: |
+          python -B -c "
+          from fixtures.wedding import wedding
+          from solver.handler import handler
+          snap, prev = wedding(benchmark=True)
+          res = handler({'snapshot': snap.model_dump(mode='json'), 'previousAssignments': [a.model_dump(mode='json') for a in prev], 'timeLimitSeconds': 2.0, 'randomSeed': 42, 'numWorkers': 1})
+          assert res['status'] == 'OPTIMAL' and res['metrics']['seatedGuests'] == 400
+          "
+
+  frontend-and-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Frontend & Backend E2E dependencies
+        run: |
+          npm --prefix web ci
+          npx --prefix web playwright install chromium
+          pip install -r api/requirements.txt -r solver/requirements.txt uvicorn
+      - name: TypeScript & Cognito Fail-Closed Production Build Check
+        env:
+          VITE_AUTH_MODE: cognito
+          VITE_COGNITO_DOMAIN: https://baraat-test.auth.ap-south-1.amazoncognito.com
+          VITE_COGNITO_CLIENT_ID: mock-spa-client
+        run: |
+          npm --prefix web run lint
+          npm --prefix web run build
+      - name: Run Mocked Cognito PKCE E2E
+        env:
+          VITE_AUTH_MODE: cognito
+          VITE_COGNITO_DOMAIN: https://baraat-test.auth.ap-south-1.amazoncognito.com
+          VITE_COGNITO_CLIENT_ID: mock-spa-client
+          NODE_PATH: ${{ github.workspace }}/web/node_modules
+        run: |
+          npm --prefix web run preview -- --host localhost --port 5173 &
+          WEB_PID=$!
+          sleep 2
+          npx --prefix web playwright test -c e2e/playwright.config.ts pkce --reporter=list
+          kill $WEB_PID
+      - name: Build Local-Dev Demo SPA & Run Full E2E
+        env:
+          VITE_AUTH_MODE: local-dev
+          ALLOW_LOCAL_DEV_AUTH: "true"
+          NOTIFICATION_PROVIDER: simulator
+          ENABLE_EXTERNAL_MESSAGING: "false"
+          NODE_PATH: ${{ github.workspace }}/web/node_modules
+        run: |
+          npm --prefix web run build
+          TMP_DB="$(mktemp /tmp/baraat_ci_XXXXXX.sqlite)"
+          LOCAL_ADAPTER_SQLITE_PATH="$TMP_DB" uvicorn api.app:app --host 127.0.0.1 --port 8000 &
+          API_PID=$!
+          npm --prefix web run preview -- --host localhost --port 5173 &
+          WEB_PID=$!
+          sleep 3
+          npx --prefix web playwright test -c e2e/playwright.config.ts baraat-mode --reporter=list
+          kill $API_PID $WEB_PID || true
+          rm -f "$TMP_DB"
