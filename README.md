@@ -2,59 +2,97 @@
 
 **Fog-Aware Round-Trip Travel & Shaadi Seating Sync**
 
-> **Live Application:** [https://baraatmode-demo.amplify.app/](https://baraatmode-demo.amplify.app/) *(deployed in `ap-south-1`; subject to final live E2E verification)*  
-> **Demo Video (3 min):** Recording in progress (link will be added upon publication)
+> **Live Application:** [https://baraatmode-demo.amplify.app/](https://baraatmode-demo.amplify.app/) *(subject to final live E2E verification)*  
+> **API Contract:** [docs/openapi.yaml](docs/openapi.yaml) | **DynamoDB Schema:** [docs/data-model.md](docs/data-model.md)
 
 ---
 
-## The Problem
+## Problem
 
-North Indian winter weddings face sudden **dense fog delays** across trains, flights, and highways. When a family's inbound train slips by 90 minutes:
-- Naive spreadsheet reshuffles break **wheelchair accessibility**, separate **nuclear families**, or violate **interpersonal conflict rules**.
-- Guests who arrive late for Wave 1 dinner may still have **early-morning return trains**, turning a late dinner into a missed departure.
-- Asking elderly relatives or traveling guests to download an app or create accounts fails at the venue gate.
+Winter fog routinely delays trains, flights, and highway arrivals during multi-day weddings. When a family's inbound arrival slips by 90 minutes:
+- Manual spreadsheet reshuffles break **wheelchair accessibility**, split **nuclear families**, or violate **interpersonal conflict rules**.
+- Moving late arrivals into a second dinner wave without checking their **booked return departure** causes missed morning trains or flights.
+- Requiring elderly relatives or traveling guests to install an app or create accounts fails at the venue gate.
 
-## The Solution
+## Solution
 
-**Baraat Mode** turns **simulated fog replay events and guest-entered itineraries** into **constraint-safe seating & catering decisions** without requiring any guest app or login:
+**Baraat Mode** connects arrival/departure timestamps directly to a constraint-safe seating optimizer and atomic booking state, with zero guest app installation:
 
-1. **Zero-App Guest `#fragment` Magic Links:** Guests open a single link (`/g#...`); the token is stripped from the browser URL bar, hashed (`INVITE#<tokenDigest>`), and scoped strictly to their household with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
-2. **Deterministic OR-Tools CP-SAT Seating Engine:** Solves Wave 1 / Wave 2 seating within a **2.0s budget**, protecting nuclear family atomicity, wheelchair-accessible & heated zones, interpersonal conflict edges (`not_same_table`, `not_adjacent_table`), 10% contiguous fog buffers, and booked return-departure deadlines.
-3. **Two-Step Stage & Atomic Publish (`409` Guard):** Proposals are validated by an **Independent Constraint Validator** before staging and committed via DynamoDB `TransactWriteItems` checking `activePlanId`, `sharedInputRevision`, and `sessionInputRevision`—returning **HTTP `409 Conflict`** if a concurrent gate check-in or RSVP arrives mid-review.
-
----
-
-## Key Working Features
-
-- **Host Command Center & Interactive Hall Floorplan:** Live SVG floorplan with Wave 1 / Wave 2 switching, heated/accessible/buffer zones, table readiness toggles, conflict management, and synchronized Before/After proposal comparison.
-- **4-Scenario Chaos & Fog Replay Engine:** Deterministic replay of *Winter Fog Delay* (canonical 17:10 shift flagging a 10-minute return-deadline conflict), *Stale Rail Telemetry*, *No Feasible Seating*, and *Gate Check-In Collision (`409`)*.
-- **Mobile-First Gate Check-In:** Idempotent (`requestId`) check-in and walk-in registration for Ushers with strict RBAC isolation (Ushers cannot publish plans, issue invites, or view host-only conflict reasons).
-- **Zero-App Guest Dashboard:** 5-step round-trip RSVP (supporting asymmetric family return groups and separate-seating consent), live 15-second polled Dinner Pass, and personal travel/alert timeline.
-- **Outbound Notification Simulator & Ledger:** Full 8-category notification ledger with 90-minute cooldown deduplication and permanent `Simulation mode · No external messages sent` guardrail (`ENABLE_EXTERNAL_MESSAGING=false`).
+1. **Zero-App Guest `#fragment` Links:** Guests open a single link (`/g#...`). The browser strips the token from the URL bar, sends an `Authorization: Bearer` header, and the backend stores only a SHA-256 `INVITE#<tokenDigest>` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+2. **Deterministic OR-Tools CP-SAT Solver:** Solves Wave 1 / Wave 2 seating inside a `2.0s` budget while enforcing nuclear family atomicity, wheelchair-accessible and heated zones, conflict edges (`not_same_table`, `not_adjacent_table`), 10% contiguous fog buffer tables, and booked return-departure cutoffs.
+3. **Two-Step Stage & Atomic Publish (`409` Guard):** Every solver output is checked by an independent constraint validator (`shared/validator.py`) before staging, then published via DynamoDB `TransactWriteItems` verifying `activePlanId`, `sharedInputRevision`, and `sessionInputRevision`. Any concurrent gate check-in or RSVP bumps the revision and rejects stale publishes with **HTTP `409 Conflict`**.
 
 ---
 
-## Technical Differentiators
+## Whole Project Architecture
 
-1. **Solver Isolation & Independent Verification:** `solver/` runs OR-Tools CP-SAT in an ECR container Lambda with **zero DynamoDB write permissions** (`AWSLambdaBasicExecutionRole` only). Every solver output must pass `shared/validator.py` inside `api/` before staging or publishing.
-2. **Dual-Clock Separation:** Keeps the **demo fixture clock** (dinner wave cutoffs and rail freshness) strictly separate from the **real server wall clock** (Cognito JWT & invite token expiry).
-3. **Local-First, Dual-Adapter Storage:** Identical transaction & condition-expression semantics across **DynamoDB**, **DynamoDB Local**, and a zero-Docker **SQLite `LocalDynamoRepository`** so the full suite runs on any laptop.
-4. **Immutable CloudFormation Change-Set Pipeline:** `infra/scripts/deploy.ps1` pins `SolverFunction` to an immutable `@sha256:` ECR digest, inspects `--template-stage Original`, binds `-Execute` to `.local/approved-deploy-plan.json` hashes, and waits for `CREATE_COMPLETE` / `UPDATE_COMPLETE`.
+Baraat Mode separates the **React SPA (`web/`)**, **stateless API & validation (`api/`)**, **isolated CP-SAT optimizer (`solver/`)**, and **dual-adapter storage (`shared/`)** so identical business logic runs locally on SQLite/DynamoDB Local and in AWS Lambda:
+
+```mermaid
+flowchart TB
+    subgraph Client["Frontend SPA (web/ · React 19 + TypeScript + Tailwind)"]
+        Entry["Entry & Staff Auth (/auth · Cognito PKCE S256)"]
+        HostUI["Host Command Center (/host · Floorplan, Proposals, Replay, Ledger)"]
+        GateUI["Gate Check-In (/gate · Idempotent Usher Flow)"]
+        GuestUI["Guest Dashboard (/g#fragment · 5-Step RSVP & 15s Dinner Pass)"]
+    end
+
+    subgraph API["API & Validation Layer (api/ · FastAPI + Mangum)"]
+        Auth["RBAC & Token Digest Auth (Host / Usher / Guest)"]
+        Services["2-Step Stage & Publish + Fog Replay + Notification Simulator"]
+        Validator["Independent Constraint Validator (shared/validator.py)"]
+    end
+
+    subgraph Solver["Isolated Optimization Engine (solver/ · OR-Tools CP-SAT)"]
+        CPSAT["Tier 1–3 Constraint Model (2.0s Budget · Zero DB Permissions)"]
+    end
+
+    subgraph Data["Shared Contracts & Persistence (shared/ + fixtures/)"]
+        Models["Pydantic v2 Models + Dual Clocks (Fixture vs. Wall Clock)"]
+        Repo["DynamoRepository (AWS) / LocalDynamoRepository (SQLite WAL)"]
+        Seed["Synthetic Fixtures (12-HH Demo, Page 12 Fog, 400-Guest Benchmark)"]
+    end
+
+    Entry & HostUI & GateUI & GuestUI -->|HTTPS + Bearer / JWT| Auth
+    Auth --> Services
+    Services -->|Bounded JSON Snapshot| CPSAT
+    CPSAT -->|Candidate Plan| Validator
+    Validator -->|Verified Plan| Services
+    Services -->|TransactWriteItems + OCC| Repo
+    Models --- Services
+    Models --- CPSAT
+    Seed --> Repo
+```
+
+### Repository Structure
+
+```text
+BaraatMode/
+├── web/            # React 19 + TypeScript + Vite + Tailwind SPA (Host, Gate, Guest, Replay)
+├── api/            # FastAPI + Mangum handlers, RBAC, 409 OCC publish, Notification Simulator
+├── solver/         # Isolated OR-Tools CP-SAT Lambda container (zero database permissions)
+├── shared/         # Pydantic v2 schemas, dual clocks, travel rules, Independent Validator, Dynamo/SQLite repo
+├── fixtures/       # 12-household demo wedding, Page 12 fog scenario, 400-person benchmark generator
+├── infra/          # AWS SAM template.yaml, PowerShell change-set deploy script, Cognito bootstrap
+├── tests/          # pytest suites covering solver contracts, API workflows, concurrency, security & deploy checks
+├── e2e/            # Playwright specs for Host, Gate, Guest isolation & Cognito PKCE flow
+└── docs/           # OpenAPI 3.1 contract (openapi.yaml), DynamoDB schema (data-model.md), screenshots
+```
 
 ---
 
-## AWS Architecture (`ap-south-1` Mumbai)
+## AWS Serverless Architecture (`ap-south-1`)
 
 ```mermaid
 flowchart LR
-    Guest["Guest Browser<br/>(/g#fragment)"] -->|Static SPA Assets| Amplify["AWS Amplify Hosting<br/>React + TypeScript SPA"]
+    Guest["Guest Browser<br/>(/g#fragment)"] -->|Static SPA Assets| Amplify["AWS Amplify Hosting<br/>Static SPA + 200 Rewrite"]
     Staff["Host / Usher Browser<br/>(/auth PKCE S256)"] -->|Static SPA Assets| Amplify
     Staff -->|OAuth2 Code + PKCE| Cognito["Amazon Cognito<br/>StaffUserPool (Host/Usher)"]
     Staff -->|HTTPS + Cognito JWT| HttpApi["Amazon API Gateway<br/>HTTP API v2 (25 req/s)"]
     Guest -->|HTTPS + Bearer Token| HttpApi
     Cognito -.->|JWT Authorizer| HttpApi
-    HttpApi --> ApiFn["AWS Lambda: ApiFunction<br/>Python 3.12 · FastAPI + Mangum<br/>Independent Validator"]
-    ApiFn -->|Invoke| SolverFn["AWS Lambda: SolverFunction<br/>ECR Container · OR-Tools CP-SAT<br/>Zero DB Permissions"]
+    HttpApi --> ApiFn["AWS Lambda: ApiFunction<br/>Python 3.12 · FastAPI + Mangum"]
+    ApiFn -->|Invoke| SolverFn["AWS Lambda: SolverFunction<br/>ECR Container · OR-Tools CP-SAT"]
     ECR["Amazon ECR<br/>Immutable @sha256 Image"] -.->|ImageUri| SolverFn
     ApiFn -->|TransactWriteItems + OCC| DDB[("Amazon DynamoDB<br/>BaraatModeTable (On-Demand)")]
     ApiFn --> CW["Amazon CloudWatch<br/>7-Day Logs + 4 Alarms"]
@@ -62,14 +100,24 @@ flowchart LR
     SolverFn --> CW
 ```
 
-### AWS Services Used (`infra/template.yaml`)
-- **AWS Amplify Hosting:** Static React/TypeScript SPA hosting with SPA `200 (Rewrite)` routing.
-- **Amazon API Gateway (HTTP API v2):** `CognitoStaffAuthorizer`, CORS origin lock, `25 req/s` throttling (`50` burst).
-- **AWS Lambda (`ApiFunction` & `SolverFunction`):** Python 3.12 FastAPI/Mangum API + isolated ECR container OR-Tools CP-SAT solver.
-- **Amazon ECR:** Immutable (`IMMUTABLE` tags, `@sha256:` digest-pinned) container repository for `SolverFunction`.
+### AWS Services Used ([infra/template.yaml](infra/template.yaml))
+- **AWS Amplify Hosting:** Serves the static React/TypeScript bundle with SPA `200 (Rewrite)` routing.
+- **Amazon API Gateway (HTTP API v2):** Enforces `CognitoStaffAuthorizer`, strict CORS origin matching, and `25 req/s` rate limiting (`50` burst).
+- **AWS Lambda (`ApiFunction` & `SolverFunction`):** Python 3.12 FastAPI/Mangum API and container-packaged OR-Tools CP-SAT solver (zero DynamoDB IAM permissions on `SolverFunction`).
+- **Amazon ECR:** `IMMUTABLE` repository storing the `@sha256:`-pinned solver container image.
 - **Amazon DynamoDB:** Single-table `BaraatModeTable` (`PK`/`SK`, `PAY_PER_REQUEST` On-Demand).
-- **Amazon Cognito:** `StaffUserPool` (`AllowAdminCreateUserOnly: true`), `Host`/`Usher` groups, PKCE `S256` SPA client, Hosted UI domain.
-- **Amazon CloudWatch:** 7-day log retention (`ApiLogGroup`, `SolverLogGroup`) and 4 alarms (`HttpApi5xxAlarm`, `ApiLambdaErrorsAlarm`, `SolverErrorsAlarm`, `SolverDurationAlarm`).
+- **Amazon Cognito:** Admin-provisioned `StaffUserPool` (`AllowAdminCreateUserOnly: true`), `Host`/`Usher` groups, PKCE `S256` SPA client, and Hosted UI domain.
+- **Amazon CloudWatch:** 7-day log retention and 4 alarms (`HttpApi5xxAlarm`, `ApiLambdaErrorsAlarm`, `SolverErrorsAlarm`, `SolverDurationAlarm`).
+
+---
+
+## Key Working Features
+
+- **Host Command Center & Interactive Hall Floorplan:** SVG floorplan with Wave 1 / Wave 2 switching, heated/wheelchair/buffer zones, table readiness toggles, conflict rules, and Before/After proposal comparison.
+- **4-Scenario Chaos & Fog Replay Engine:** Deterministic replay of *Winter Fog Delay* (17:10 shift flagging a 10-minute return-deadline conflict), *Stale Rail Telemetry*, *No Feasible Seating*, and *Gate Check-In Collision (`409`)*.
+- **Mobile-First Gate Check-In:** Idempotent (`requestId`) check-in and walk-in registration for Ushers; Ushers cannot publish plans, create invites, or view host-only conflict reasons.
+- **Zero-App Guest Dashboard:** 5-step round-trip RSVP (asymmetric return subgroups and separate-seating consent), 15-second polled Dinner Pass, and personal travel/alert timeline.
+- **Outbound Notification Simulator & Ledger:** 8-category ledger with 90-minute cooldown deduplication and permanent `Simulation mode · No external messages sent` guardrail (`ENABLE_EXTERNAL_MESSAGING=false`).
 
 ---
 
@@ -130,8 +178,8 @@ npm.cmd --prefix web run build
 ## Verified Test & Benchmark Results
 
 - **Backend, Solver, Security & QA (`pytest tests/api tests/solver`):**
-  - **73 passed, 0 skipped** with DynamoDB Local enabled (verified in Phase 07A sign-off).
-  - **67 passed, 6 skipped** in zero-Docker SQLite mode after the final `infra/scripts/deploy.ps1` patch (`6` DynamoDB Local cases skipped when `TRACK_A_DDB_PORT` is unset).
+  - **73 passed, 0 skipped** with DynamoDB Local enabled.
+  - **67 passed, 6 skipped** in zero-Docker SQLite mode after the final deployment script update (`6` DynamoDB Local cases skipped when `TRACK_A_DDB_PORT` is unset).
 - **Playwright E2E (`e2e/`):**
   - Cognito PKCE flow (`e2e/pkce.spec.ts`): **1 passed**.
   - Full Host / Gate / Guest / `409` Replay / Responsive (`e2e/baraat-mode.spec.ts`): **3 passed**.
@@ -143,11 +191,11 @@ npm.cmd --prefix web run build
 
 ## Honest Limitations
 
-- **External Messaging Disabled:** `NOTIFICATION_PROVIDER=simulator` and `ENABLE_EXTERNAL_MESSAGING=false` are enforced; no live SMS or WhatsApp messages are sent (TRAI DLT / Meta approval out of hackathon scope).
-- **Simulated Travel Telemetry:** Fog disruptions use deterministic allowlisted replay fixtures rather than paid live Indian Railways/flight APIs.
-- **Demo Scope:** Seeded demo data is synthetic (`weddingId=demo`); multi-session extensions beyond the core Reception Dinner flow and deterministic P1 Smart Intake Parser enhancements remain documented on the roadmap.
+- **External Messaging Disabled:** `NOTIFICATION_PROVIDER=simulator` and `ENABLE_EXTERNAL_MESSAGING=false` are enforced; no live SMS or WhatsApp messages are sent.
+- **Simulated Travel Telemetry:** Fog disruptions use deterministic allowlisted replay fixtures and guest-entered itineraries rather than paid live rail/flight APIs.
+- **Demo Scope:** Seeded demo data is synthetic (`weddingId=demo`); multi-session extensions beyond the core Reception Dinner flow and deterministic P1 Smart Intake Parser enhancements remain on the roadmap.
 
 ## Learning & Growth
 
 - Separating **CP-SAT optimization** (zero DB permissions) from **Independent Constraint Validation** and **DynamoDB `TransactWriteItems` (`409` OCC)** prevents race conditions between background solves and live gate check-ins.
-- Testing Windows PowerShell `5.1` + AWS SAM CLI `1.175.0` + Amplify manual `.zip` deployments surfaced real cross-platform edges (backslash ZIP entries, `2>&1` `NativeCommandError`, `--template-stage Original`, and `--image-repositories`) that are now covered by automated regression tests.
+- Testing Windows PowerShell `5.1`, AWS SAM CLI `1.175.0`, and Amplify manual `.zip` deployments surfaced cross-platform edge cases (backslash ZIP paths, `2>&1` `NativeCommandError`, `--template-stage Original`, and `--image-repositories`) that are now covered by automated regression tests.
