@@ -2,7 +2,7 @@
 
 **Fog-Aware Round-Trip Travel & Shaadi Seating Sync**
 
-> **Live Application:** [https://baraatmode-demo.amplify.app/](https://baraatmode-demo.amplify.app/) *(subject to final live E2E verification)*  
+> **Live Application:** [https://baraatmode-demo.amplify.app/](https://baraatmode-demo.amplify.app/)  
 > **API Contract:** [docs/openapi.yaml](docs/openapi.yaml) | **DynamoDB Schema:** [docs/data-model.md](docs/data-model.md)
 
 ---
